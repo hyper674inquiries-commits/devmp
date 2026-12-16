@@ -31,10 +31,16 @@ real VM with random inputs and confirms the lifted result predicts it. You get a
   symbol/export table.
 - **External-call summaries** — resolved calls kept as named functions over
   their args (`helper(a+b)`), not inlined or concretized.
-- **Concolic multi-path**, **memory-write capture**, **vm-enter enumeration**.
-- **ASLR rebasing** + cross-process TEB (`NtQueryInformationThread`).
-- Fast engine (byte-pattern dispatch, no per-instruction Capstone on the hot path).
-- **Ghidra / IDA export** (annotations + patch-back stub).
+- **OEP recovery + image rebuild** — write-then-execute OEP finder; rebuilds a
+  standalone PE with a reconstructed import table and EP=OEP.
+- **Per-function context capture** — a ptrace breakpoint capturer dumps each
+  function's real runtime context (registers + live memory), so pointer-arg /
+  stateful functions devirt correctly. Doubles as a Linux live-process
+  snapshotter.
+- **Whole-binary batch** — devirt every function entry, per-function verdicts.
+- Concolic multi-path, memory-write capture, vm-enter enumeration, ASLR
+  rebasing + cross-process TEB, fast engine (byte-pattern dispatch),
+  Ghidra / IDA export.
 
 ## Build
 
@@ -52,19 +58,31 @@ pip install -r requirements.txt
 
 ## Usage
 
+Devirtualize a function:
 ```
 unvmp snapshot --pid <pid> --tid <tid> --start <vm_enter_va> func.snap
 unvmp trace    func.snap
 python python/devirt.py func.snap --verify 16 --paths 6 --ghidra --ida -o func.ll
 ```
-
-Output per run: `func_<reg>.ll` + `.s` (x86), a merged `func_cfg.ll(.s)` when the
-function branches, a verification verdict, captured memory writes, and optional
+Output: `func_<reg>.ll` + `.s` (x86), a merged `func_cfg.ll(.s)` when the
+function branches, a verification verdict, captured memory writes, optional
 Ghidra/IDA scripts.
 
 List vm-enters:
 ```
 python python/devirt.py image.snap --enumerate
+```
+
+Capture real per-function contexts (Linux), then batch-devirt:
+```
+python tests/ctx_capture.py ./target 0x<fn1> 0x<fn2> ...
+python tests/batch.py ./target image.snap
+```
+
+Recover OEP and rebuild an unpacked image:
+```
+python tests/oep_find.py ./unpacked 0x<stub_entry>      # finds OEP
+python tools/pe_rebuild.py dumped.exe rebuilt.exe        # rebuild IAT + set OEP
 ```
 
 No live target? Make a snapshot from any PE/ELF for testing:
@@ -74,24 +92,28 @@ python examples/make_snapshot_from_pe.py target.exe test.snap
 
 ## Validated against ground truth
 
-`tests/` has small controllable VMs with known semantics; each validator prints
-a PASS/FAIL verdict vs the real VM:
+`tests/` has small controllable VMs/functions with known semantics; each
+validator prints a PASS/FAIL verdict vs the real program:
 
-| fixture | function | validates |
-|---|---|---|
-| `mini_vm.c`      | `(a<b)?a+b:a^b`                   | CFG merge (1 branch) |
-| `mini_vm2.c`     | `(a<b)?a+b:(a<100?a^b:a-b)`       | N-branch CFG (3 paths) — 3000/3000 |
-| `mini_vm3.c`     | writes result to memory          | memory-store reconstruction — 2000/2000 |
-| `mini_vm_call.c` | `helper(a+b)`                    | import resolution + call summaries — 2000/2000 |
+| fixture | checks |
+|---|---|
+| `mini_vm.c`      | CFG merge (1 branch) |
+| `mini_vm2.c`     | N-branch CFG (3 paths) — 3000/3000 |
+| `mini_vm3.c`     | memory-store reconstruction — 2000/2000 |
+| `mini_vm_call.c` | import resolution + call summaries — 2000/2000 |
+| `oep_fixture.c`  | OEP auto-recovery — exact match |
+| `batch_fixture.c`| whole-binary batch — 4/4 verified |
+| `ctx_fixture.c`  | per-function context capture — exact (60/70) |
 
 ## What it does / doesn't
 
-Does: single- and multi-path functions, memory stores, resolved imports, ASLR,
-and self-verifies the output.
+Does: single- and multi-path functions, memory stores, resolved imports,
+per-function runtime context, OEP recovery + import-table rebuild, ASLR, and
+self-verifies the output.
 
-Doesn't (yet): rebuild a runnable image (import resolver is done; OEP + loadable
-PE reconstruction is not), Intel-PT / DBI stealth capture, whole-binary batch at
-scale. See `docs/IMPROVEMENTS.md` for the exact status of each.
+Doesn't (yet): **Intel-PT** transparent capture (needs the CPU feature). The
+rebuilt PE is structurally validated (parses, imports match, EP set) — running
+it is a Windows step. See `docs/IMPROVEMENTS.md` for the exact status of each.
 
 ## Notes
 
