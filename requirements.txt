@@ -1,0 +1,4 @@
+triton-library>=1.0
+llvmlite>=0.43
+capstone>=5.0
+pefile>=2023.2.7

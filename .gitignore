@@ -1,0 +1,14 @@
+# never commit malware, snapshots, or large build artifacts
+*.exe
+*.snap
+*.snap.gz
+*.ll
+*.s
+*.o
+*.obj
+build/
+offline/
+target/
+wheels/
+*.whl
+__pycache__/
