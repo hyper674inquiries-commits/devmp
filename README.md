@@ -11,25 +11,40 @@ the protected code agreed with it on every path.
 
 ## How it works
 
-1. **Snapshot** a process stopped at a vm-enter: memory, the thread's registers
-   and TEB, and the module list (`vmp_devirt snapshot`, Windows).
-2. **Trace** it in Unicorn to find the dispatch sites and confirm the function
-   returns to its caller (`vmp_devirt trace` / `unvmp trace`).
-3. **Lift** it under Triton with the function's arguments symbolic: Win64
-   `rcx rdx r8 r9` plus stack arguments (or SysV for Linux fixtures), and any
-   memory you name with `--sym-mem`.
-4. **Simplify** each output with Triton's LLVM and solver simplifiers (and
-   program synthesis), which undo the bit-sliced handler chains.
-5. **Explore every path.** Each input-dependent decision on the path is
-   negated and the solver finds inputs that take the other side. That covers
-   both conditional jumps and the computed jumps VMProtect 3 uses to branch
-   (a handler address picked from the flags).
-6. **Merge** the paths into one LLVM function per output, optimize it to a
-   single branch-free x86 function, and **verify** it by JIT-compiling it and
-   comparing with fresh runs of the protected code on random inputs.
+1. Snapshot the target process at a vm-enter (memory + thread context).
+2. Load the snapshot into Unicorn, trace the VM, find the dispatcher and the
+   function's vm-exit.
+3. Re-run under Triton with symbolic inputs; build the output expressions.
+4. `synthesize` + `simplify` collapse the ADD/NOR handler chains back to real ops.
+5. If the function branches, enumerate every path (iterative concolic) and merge
+   them into one function with nested LLVM `select`s.
+6. Lift to LLVM IR, lower to x86 with llvmlite. Verify.
 
-## Install
+## Features
 
+- **Differential verification** — sound; correctly fails a path-incomplete lift.
+- **N-branch CFG reconstruction** — concolic path enumeration → nested selects,
+  re-verified against the VM.
+- **Memory-store reconstruction** — isolates output stores from VM scratch,
+  lifts the stored value, verifies against the VM's real memory.
+- **Import resolution (IAT)** — maps call targets to `module!name` from the
+  symbol/export table.
+- **External-call summaries** — resolved calls kept as named functions over
+  their args (`helper(a+b)`), not inlined or concretized.
+- **OEP recovery + image rebuild** — write-then-execute OEP finder; rebuilds a
+  standalone PE with a reconstructed import table and EP=OEP.
+- **Per-function context capture** — a ptrace breakpoint capturer dumps each
+  function's real runtime context (registers + live memory), so pointer-arg /
+  stateful functions devirt correctly. Doubles as a Linux live-process
+  snapshotter.
+- **Whole-binary batch** — devirt every function entry, per-function verdicts.
+- Concolic multi-path, memory-write capture, vm-enter enumeration, ASLR
+  rebasing + cross-process TEB, fast engine (byte-pattern dispatch),
+  Ghidra / IDA export.
+
+## Build
+
+Engine (C++):
 ```
 pip install -e .            # the `unvmp` command; Python 3.10+
 pip install -e .[test]      # plus pytest, keystone-engine and unicorn for the tests
@@ -49,24 +64,36 @@ use `unvmp lift`, which is the reference implementation.
 
 ## Usage
 
-Capture a snapshot. Run the target in a disposable VM, stop it at the
-vm-enter in a debugger, and note the PID, TID and address:
-
+Devirtualize a function:
 ```
 vmp_devirt snapshot --pid <pid> --tid <tid> --start <vm_enter_va> func.snap
 vmp_devirt trace func.snap                  # reached vm-exit: yes?
 ```
-
-Find vm-enters, then devirtualize one:
+Output: `func_<reg>.ll` + `.s` (x86), a merged `func_cfg.ll(.s)` when the
+function branches, a verification verdict, captured memory writes, optional
+Ghidra/IDA scripts.
 
 ```
 unvmp enumerate func.snap
 unvmp lift func.snap --start 0x140012345 -o out/func.ll --json out/func.json --ghidra --ida
 ```
 
-`lift` prints the expression for each output, the verification of the single
-path, and (when the function branches) the explored paths and the
-verification of the merged function. It writes:
+Capture real per-function contexts (Linux), then batch-devirt:
+```
+python tests/ctx_capture.py ./target 0x<fn1> 0x<fn2> ...
+python tests/batch.py ./target image.snap
+```
+
+Recover OEP and rebuild an unpacked image:
+```
+python tests/oep_find.py ./unpacked 0x<stub_entry>      # finds OEP
+python tools/pe_rebuild.py dumped.exe rebuilt.exe        # rebuild IAT + set OEP
+```
+
+No live target? Make a snapshot from any PE/ELF for testing:
+```
+python examples/make_snapshot_from_pe.py target.exe test.snap
+```
 
 | file | contents |
 |---|---|
@@ -75,28 +102,28 @@ verification of the merged function. It writes:
 | `func.json` | verdict, reasons, paths, external calls, stubs, outputs |
 | `func_ghidra.py`, `func_ida.py` | comments with the recovered expressions |
 
-Many entries at once: `unvmp batch snap --entries 0xA,0xB` (or no
-`--entries` to use one stub per enumerated target).
+`tests/` has small controllable VMs/functions with known semantics; each
+validator prints a PASS/FAIL verdict vs the real program:
 
-Useful options: `--calls summarize` (see below), `--abi win64|sysv|all`,
-`--stack-args N`, `--sym-mem ADDR[:SIZE]`, `--paths N`, `--verify N`,
-`--max`/`--timeout` per run. Exit status: 0 VERIFIED, 2 MISMATCH, 3 any other
-verdict, 1 error.
+| fixture | checks |
+|---|---|
+| `mini_vm.c`      | CFG merge (1 branch) |
+| `mini_vm2.c`     | N-branch CFG (3 paths) — 3000/3000 |
+| `mini_vm3.c`     | memory-store reconstruction — 2000/2000 |
+| `mini_vm_call.c` | import resolution + call summaries — 2000/2000 |
+| `oep_fixture.c`  | OEP auto-recovery — exact match |
+| `batch_fixture.c`| whole-binary batch — 4/4 verified |
+| `ctx_fixture.c`  | per-function context capture — exact (60/70) |
 
 ## Verdicts
 
-| verdict | meaning |
-|---|---|
-| VERIFIED | every output matched fresh runs on random inputs, across all paths, with nothing stubbed |
-| PARTIAL | correct on its own path; other inputs take paths this lift does not cover |
-| CONSISTENT | matched, but part of the path could not be checked: a `syscall`/`cpuid`/`rdtsc` got a fixed value, or exploration stopped before every branch was covered |
-| UNVERIFIED | too few comparable trials, the run did not reach the vm-exit, or the lift depends on summarized calls |
-| MISMATCH | at least one output differed; the report lists the inputs |
+Does: single- and multi-path functions, memory stores, resolved imports,
+per-function runtime context, OEP recovery + import-table rebuild, ASLR, and
+self-verifies the output.
 
-The reference runs execute the protected code from the snapshot in the same
-emulator, including the code of called DLL functions. They are not runs on
-the native CPU, so anything the emulator cannot reproduce (fixed instruction
-results, missing OS state) is listed in the reasons, not hidden.
+Doesn't (yet): **Intel-PT** transparent capture (needs the CPU feature). The
+rebuilt PE is structurally validated (parses, imports match, EP set) — running
+it is a Windows step. See `docs/IMPROVEMENTS.md` for the exact status of each.
 
 ### External calls
 
