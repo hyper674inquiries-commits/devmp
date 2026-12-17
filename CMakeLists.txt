@@ -4,43 +4,67 @@ project(vmp_devirt CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# ---- options ----
 option(WITH_TRITON "Build the Triton symbolic lifter (devirt command)" ON)
+option(BUILD_TESTS "Build the native engine tests" ON)
 
-# ---- dependencies ----
-# Recommended: vcpkg. Example configure line (Windows, x64):
-#   cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake ^
-#         -DVCPKG_TARGET_TRIPLET=x64-windows
-#   vcpkg install unicorn capstone triton llvm
-find_path(UNICORN_INCLUDE unicorn/unicorn.h)
-find_library(UNICORN_LIB NAMES unicorn)
-find_path(CAPSTONE_INCLUDE capstone/capstone.h)
-find_library(CAPSTONE_LIB NAMES capstone)
+# Unicorn: vcpkg (`vcpkg install unicorn`), or point UNICORN_ROOT at a folder
+# with include/unicorn/unicorn.h and lib/unicorn.lib (the `unicorn` Python
+# wheel ships exactly that layout under site-packages/unicorn).
+find_path(UNICORN_INCLUDE unicorn/unicorn.h HINTS ${UNICORN_ROOT}/include)
+find_library(UNICORN_LIB NAMES unicorn HINTS ${UNICORN_ROOT}/lib)
+if(NOT UNICORN_INCLUDE OR NOT UNICORN_LIB)
+    message(FATAL_ERROR "Unicorn not found: install it with vcpkg or set -DUNICORN_ROOT=...")
+endif()
 
-add_executable(vmp_devirt
-    src/main.cpp
-    src/engine.cpp
-    src/snapshot_win.cpp)
+add_library(vmp_core STATIC src/engine.cpp)
+target_include_directories(vmp_core PUBLIC include ${UNICORN_INCLUDE})
+target_link_libraries(vmp_core PUBLIC ${UNICORN_LIB})
+if(MSVC)
+    target_compile_options(vmp_core PUBLIC /W4 /permissive-)
+else()
+    target_compile_options(vmp_core PUBLIC -Wall -Wextra)
+endif()
 
-target_include_directories(vmp_devirt PRIVATE include ${UNICORN_INCLUDE} ${CAPSTONE_INCLUDE})
-target_link_libraries(vmp_devirt PRIVATE ${UNICORN_LIB} ${CAPSTONE_LIB})
+add_executable(vmp_devirt src/main.cpp src/snapshot_win.cpp)
+target_link_libraries(vmp_devirt PRIVATE vmp_core)
+if(WIN32)
+    target_link_libraries(vmp_devirt PRIVATE psapi)
+endif()
 
-if (WITH_TRITON)
+if(WITH_TRITON)
     find_package(triton CONFIG QUIET)
-    target_sources(vmp_devirt PRIVATE src/lifter_triton.cpp)
-    if (triton_FOUND)
+    if(triton_FOUND)
+        target_sources(vmp_devirt PRIVATE src/lifter_triton.cpp)
         target_link_libraries(vmp_devirt PRIVATE triton::triton)
     else()
-        # fallback: link by name if vcpkg exported plain lib
         find_library(TRITON_LIB NAMES triton libtriton)
         find_path(TRITON_INCLUDE triton/context.hpp)
-        target_include_directories(vmp_devirt PRIVATE ${TRITON_INCLUDE})
-        target_link_libraries(vmp_devirt PRIVATE ${TRITON_LIB})
+        if(TRITON_LIB AND TRITON_INCLUDE)
+            target_sources(vmp_devirt PRIVATE src/lifter_triton.cpp)
+            target_include_directories(vmp_devirt PRIVATE ${TRITON_INCLUDE})
+            target_link_libraries(vmp_devirt PRIVATE ${TRITON_LIB})
+        else()
+            message(WARNING "Triton not found: building without the devirt command (use python/devirt.py)")
+            target_compile_definitions(vmp_devirt PRIVATE NO_TRITON=1)
+        endif()
     endif()
 else()
     target_compile_definitions(vmp_devirt PRIVATE NO_TRITON=1)
 endif()
 
-if (WIN32)
-    target_link_libraries(vmp_devirt PRIVATE psapi)
+if(BUILD_TESTS)
+    enable_testing()
+    add_executable(engine_tests tests/native/engine_tests.cpp)
+    target_link_libraries(engine_tests PRIVATE vmp_core)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        # Fixture snapshots come from tests/fixtures.py (needs keystone-engine).
+        set(FIXTURE_DIR ${CMAKE_BINARY_DIR}/fixtures)
+        add_test(NAME make_fixtures COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/fixtures.py ${FIXTURE_DIR})
+        set_tests_properties(make_fixtures PROPERTIES FIXTURES_SETUP snapshots)
+        add_test(NAME engine_tests COMMAND engine_tests ${FIXTURE_DIR})
+        set_tests_properties(engine_tests PROPERTIES FIXTURES_REQUIRED snapshots)
+    else()
+        add_test(NAME engine_tests COMMAND engine_tests)
+    endif()
 endif()

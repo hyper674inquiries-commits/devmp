@@ -1,13 +1,11 @@
 // snapshot_win.cpp — Windows process snapshot capturer.
-// Compiles only on Windows. Attaches to a target PID, suspends it, dumps all
-// committed readable regions + the chosen thread context + module list into a
-// portable snapshot file for the OS-independent devirt engine.
+// Suspends the target, dumps its committed readable memory, the chosen
+// thread's registers (with that thread's own TEB as gs_base) and the module
+// list into a portable snapshot for the OS-independent engine.
 //
-// Workflow on your sandbox:
-//   1. Run Anomaly.exe under a debugger (x64dbg); break at the vm-enter you
-//      want to devirtualize (e.g. the ECDSA config-auth routine).
-//   2. vmp_devirt snapshot --pid <PID> --tid <TID> --start <vm_enter_va> out.snap
-//   3. vmp_devirt devirt out.snap --func <vm_enter_va> -o func.ll
+//   vmp_devirt snapshot --pid <PID> --tid <TID> --start <vm_enter_va> out.snap
+//
+// Capture in a disposable VM. The target keeps running after the capture.
 #include "snapshot.hpp"
 #include <cstdio>
 #include <cstring>
@@ -16,156 +14,197 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <psapi.h>
+#include <vector>
 
 namespace vmp {
 
-static bool enable_debug_priv(){
-    HANDLE tok; TOKEN_PRIVILEGES tp{};
-    if(!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY, &tok))
-        return false;
-    LookupPrivilegeValue(nullptr, SE_DEBUG_NAME, &tp.Privileges[0].Luid);
+namespace {
+
+struct Handle {
+    HANDLE h = nullptr;
+    explicit Handle(HANDLE v = nullptr) : h(v) {}
+    ~Handle(){ if(h && h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    explicit operator bool() const { return h && h != INVALID_HANDLE_VALUE; }
+};
+
+void enable_debug_privilege(){
+    HANDLE tok = nullptr;
+    if(!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES|TOKEN_QUERY, &tok)) return;
+    Handle t(tok);
+    TOKEN_PRIVILEGES tp{};
+    if(!LookupPrivilegeValueW(nullptr, L"SeDebugPrivilege", &tp.Privileges[0].Luid)) return;
     tp.PrivilegeCount = 1;
     tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
-    bool ok = AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
-    CloseHandle(tok);
-    return ok;
+    AdjustTokenPrivileges(t.h, FALSE, &tp, sizeof(tp), nullptr, nullptr);
 }
 
-static void suspend_all(DWORD pid){
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    THREADENTRY32 te{ sizeof(te) };
-    if(Thread32First(snap,&te)) do {
-        if(te.th32OwnerProcessID==pid){
-            HANDLE t=OpenThread(THREAD_SUSPEND_RESUME,FALSE,te.th32ThreadID);
-            if(t){ SuspendThread(t); CloseHandle(t); }
+// Suspends every thread of `pid` and remembers exactly which ones were
+// suspended, so only those are resumed (and each only once).
+class ProcessFreeze {
+public:
+    explicit ProcessFreeze(DWORD pid){
+        Handle snap(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+        if(!snap) return;
+        THREADENTRY32 te{}; te.dwSize = sizeof(te);
+        for(BOOL ok = Thread32First(snap.h, &te); ok; ok = Thread32Next(snap.h, &te)){
+            if(te.th32OwnerProcessID != pid) continue;
+            HANDLE t = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+            if(!t){ failed_++; continue; }
+            if(SuspendThread(t) == (DWORD)-1){ CloseHandle(t); failed_++; continue; }
+            threads_.push_back(t);
         }
-    } while(Thread32Next(snap,&te));
-    CloseHandle(snap);
-}
+    }
+    ~ProcessFreeze(){
+        for(HANDLE t : threads_){ ResumeThread(t); CloseHandle(t); }
+    }
+    size_t suspended() const { return threads_.size(); }
+    size_t failed() const { return failed_; }
+private:
+    std::vector<HANDLE> threads_;
+    size_t failed_ = 0;
+};
 
-// (#6) read the TARGET thread's TEB base cross-process (correct gs_base),
-// instead of the stub's own TEB. Uses NtQueryInformationThread.
-typedef LONG NTSTATUS;
-struct CLIENT_ID_ { PVOID u1, u2; };
+typedef LONG NTSTATUS_;
 struct THREAD_BASIC_INFORMATION_ {
-    NTSTATUS ExitStatus; PVOID TebBaseAddress; CLIENT_ID_ ClientId;
+    NTSTATUS_ ExitStatus; PVOID TebBaseAddress; struct { PVOID p, t; } ClientId;
     ULONG_PTR AffinityMask; LONG Priority; LONG BasePriority;
 };
-static uint64_t query_teb_base(HANDLE thread){
-    typedef NTSTATUS (NTAPI *PFN)(HANDLE, ULONG, PVOID, ULONG, PULONG);
-    static PFN p = (PFN)GetProcAddress(GetModuleHandleA("ntdll.dll"),
-                                       "NtQueryInformationThread");
-    if(!p) return 0;
+
+// The target thread's TEB (= its gs_base on x64), read cross-process.
+uint64_t query_teb_base(HANDLE thread){
+    typedef NTSTATUS_ (NTAPI *Fn)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    static Fn fn = (Fn)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread");
+    if(!fn) return 0;
     THREAD_BASIC_INFORMATION_ tbi{};
-    if(p(thread, 0 /*ThreadBasicInformation*/, &tbi, sizeof(tbi), nullptr) == 0)
-        return (uint64_t)tbi.TebBaseAddress;
-    return 0;
+    return fn(thread, 0 /*ThreadBasicInformation*/, &tbi, sizeof(tbi), nullptr) == 0
+        ? (uint64_t)tbi.TebBaseAddress : 0;
 }
 
-static bool get_thread_ctx(DWORD tid, Context& out){
-    HANDLE t=OpenThread(THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION,FALSE,tid);
+bool thread_belongs_to(DWORD tid, DWORD pid){
+    Handle t(OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid));
+    return t && GetProcessIdOfThread(t.h) == pid;
+}
+
+bool get_thread_context(DWORD tid, Context& out){
+    Handle t(OpenThread(THREAD_GET_CONTEXT|THREAD_QUERY_INFORMATION, FALSE, tid));
     if(!t) return false;
     CONTEXT c{}; c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
-    bool ok = GetThreadContext(t, &c);
-    uint64_t teb = query_teb_base(t);
-    CloseHandle(t);
-    if(!ok) return false;
+    if(!GetThreadContext(t.h, &c)) return false;
     out.rax=c.Rax; out.rbx=c.Rbx; out.rcx=c.Rcx; out.rdx=c.Rdx;
     out.rsi=c.Rsi; out.rdi=c.Rdi; out.rbp=c.Rbp; out.rsp=c.Rsp;
     out.r8=c.R8; out.r9=c.R9; out.r10=c.R10; out.r11=c.R11;
     out.r12=c.R12; out.r13=c.R13; out.r14=c.R14; out.r15=c.R15;
     out.rip=c.Rip; out.rflags=c.EFlags;
-    // gs_base = the TARGET thread's TEB base (queried cross-process above).
-    out.gs_base = teb;
-    out.fs_base = 0;
-    return true;
+    out.gs_base = query_teb_base(t.h);
+    out.fs_base = 0;                       // unused by x64 user-mode code
+    return out.gs_base != 0;
 }
 
-int do_snapshot(DWORD pid, DWORD tid, uint64_t start_override,
-                uint64_t image_base, const char* outpath){
-    enable_debug_priv();
-    HANDLE ph = OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ|
-                            PROCESS_SUSPEND_RESUME, FALSE, pid);
-    if(!ph){ fprintf(stderr,"OpenProcess failed %lu\n", GetLastError()); return 1; }
-    suspend_all(pid);
+bool readable(const MEMORY_BASIC_INFORMATION& m){
+    const DWORD r = PAGE_READONLY|PAGE_READWRITE|PAGE_EXECUTE_READ|PAGE_EXECUTE_READWRITE|
+                    PAGE_WRITECOPY|PAGE_EXECUTE_WRITECOPY;
+    return m.State == MEM_COMMIT && (m.Protect & r) && !(m.Protect & (PAGE_GUARD|PAGE_NOACCESS));
+}
+
+// Read a region; if the bulk read fails (part of it became unreadable), fall
+// back to page-by-page reads and keep each contiguous readable run.
+size_t read_region(HANDLE ph, uint64_t base, size_t size, DWORD prot, std::vector<Region>& out){
+    Region r; r.hdr.base = base; r.hdr.prot = prot; r.data.resize(size);
+    SIZE_T got = 0;
+    if(ReadProcessMemory(ph, (LPCVOID)base, r.data.data(), size, &got) && got == size){
+        r.hdr.size = size; out.push_back(std::move(r)); return size;
+    }
+    size_t total = 0;
+    Region run; run.hdr.prot = prot;
+    std::vector<uint8_t> page(0x1000);
+    auto flush = [&]{ if(!run.data.empty()){ run.hdr.size = run.data.size(); total += run.data.size(); out.push_back(std::move(run)); run = Region{}; run.hdr.prot = prot; } };
+    for(uint64_t p = base; p < base + size; p += 0x1000){
+        SIZE_T n = 0;
+        if(ReadProcessMemory(ph, (LPCVOID)p, page.data(), 0x1000, &n) && n == 0x1000){
+            if(run.data.empty()) run.hdr.base = p;
+            run.data.insert(run.data.end(), page.begin(), page.end());
+        } else flush();
+    }
+    flush();
+    return total;
+}
+
+} // namespace
+
+int do_snapshot(DWORD pid, DWORD tid, uint64_t start, uint64_t image_base,
+                uint64_t max_region_mb, const char* outpath){
+    enable_debug_privilege();
+    Handle ph(OpenProcess(PROCESS_QUERY_INFORMATION|PROCESS_VM_READ, FALSE, pid));
+    if(!ph){ std::fprintf(stderr, "OpenProcess(%lu) failed: %lu\n", pid, GetLastError()); return 1; }
+    BOOL wow64 = FALSE;
+    if(IsWow64Process(ph.h, &wow64) && wow64){
+        std::fprintf(stderr, "target is a 32-bit process; only x64 targets are supported\n"); return 1;
+    }
+    if(!thread_belongs_to(tid, pid)){
+        std::fprintf(stderr, "thread %lu does not belong to process %lu\n", tid, pid); return 1;
+    }
 
     Snapshot s;
-    std::memcpy(s.hdr.magic, "VMPSNAP1", 8);
-    s.hdr.version = 1;
-    s.hdr.image_base = image_base;
-
-    // thread context (the gs_base from __readgsqword is OUR teb, not the target's;
-    // for cross-process capture read it from the target: see note. We instead
-    // take gs_base from the target's TEB via NtQueryInformationThread in a full
-    // build; here we capture registers and let the engine recover gs if needed.)
-    if(!get_thread_ctx(tid, s.ctx))
-        fprintf(stderr,"warning: GetThreadContext(tid=%lu) failed\n", tid);
-    if(start_override) s.hdr.start_rip = start_override;
-
-    // enumerate committed readable regions
-    MEMORY_BASIC_INFORMATION mbi{};
-    uint8_t* addr = nullptr;
-    size_t total = 0;
-    while(VirtualQueryEx(ph, addr, &mbi, sizeof(mbi)) == sizeof(mbi)){
-        uint64_t base = (uint64_t)mbi.BaseAddress;
-        size_t   rsz  = mbi.RegionSize;
-        bool readable = (mbi.State==MEM_COMMIT) &&
-                        (mbi.Protect & (PAGE_READONLY|PAGE_READWRITE|PAGE_EXECUTE_READ|
-                                        PAGE_EXECUTE_READWRITE|PAGE_WRITECOPY|
-                                        PAGE_EXECUTE_WRITECOPY)) &&
-                        !(mbi.Protect & PAGE_GUARD);
-        if(readable && rsz>0 && rsz < (512ull<<20)){
-            Region r; r.hdr.base=base; r.hdr.size=rsz; r.hdr.prot=mbi.Protect;
-            r.data.resize(rsz);
-            SIZE_T got=0;
-            if(ReadProcessMemory(ph, mbi.BaseAddress, r.data.data(), rsz, &got) && got>0){
-                r.data.resize(got); r.hdr.size=got;
-                s.regions.push_back(std::move(r));
-                total += got;
+    size_t total = 0, skipped_large = 0;
+    {
+        ProcessFreeze freeze(pid);
+        if(freeze.failed())
+            std::fprintf(stderr, "warning: %zu thread(s) could not be suspended; memory may change during capture\n", freeze.failed());
+        if(!get_thread_context(tid, s.ctx)){
+            std::fprintf(stderr, "GetThreadContext/TEB query for thread %lu failed: %lu\n", tid, GetLastError());
+            return 1;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        const uint64_t limit = max_region_mb << 20;
+        for(uint64_t addr = 0; VirtualQueryEx(ph.h, (LPCVOID)addr, &mbi, sizeof(mbi)) == sizeof(mbi); ){
+            const uint64_t base = (uint64_t)mbi.BaseAddress, size = mbi.RegionSize;
+            if(readable(mbi) && size){
+                if(size > limit) skipped_large++;
+                else total += read_region(ph.h, base, (size_t)size, mbi.Protect, s.regions);
+            }
+            if(base + size <= addr) break;
+            addr = base + size;
+        }
+        HMODULE mods[1024]; DWORD need = 0;
+        if(EnumProcessModulesEx(ph.h, mods, sizeof(mods), &need, LIST_MODULES_ALL)){
+            const DWORD count = need / sizeof(HMODULE);
+            if(count > 1024) std::fprintf(stderr, "warning: %lu modules, only the first 1024 are recorded\n", count);
+            for(DWORD i = 0; i < count && i < 1024; i++){
+                Module m{}; MODULEINFO mi{};
+                if(!GetModuleInformation(ph.h, mods[i], &mi, sizeof(mi))) continue;
+                m.base = (uint64_t)mi.lpBaseOfDll; m.size = mi.SizeOfImage;
+                GetModuleBaseNameA(ph.h, mods[i], m.name, sizeof(m.name) - 1);
+                s.modules.push_back(m);
             }
         }
-        addr = (uint8_t*)base + rsz;
-        if(base + rsz < base) break;
-    }
+    } // threads resume here
 
-    // module list
-    HMODULE mods[1024]; DWORD need=0;
-    if(EnumProcessModulesEx(ph, mods, sizeof(mods), &need, LIST_MODULES_ALL)){
-        DWORD count = need/sizeof(HMODULE);
-        for(DWORD i=0;i<count && i<1024;i++){
-            Module m{}; MODULEINFO mi{};
-            GetModuleInformation(ph, mods[i], &mi, sizeof(mi));
-            m.base=(uint64_t)mi.lpBaseOfDll; m.size=mi.SizeOfImage;
-            GetModuleBaseNameA(ph, mods[i], m.name, sizeof(m.name)-1);
-            s.modules.push_back(m);
-            if(image_base==0 && i==0) s.hdr.image_base=m.base;
-        }
-    }
-    s.hdr.region_count=(uint32_t)s.regions.size();
-    s.hdr.module_count=(uint32_t)s.modules.size();
-
-    // resume
-    HANDLE th=CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
-    THREADENTRY32 te{sizeof(te)};
-    if(Thread32First(th,&te)) do{
-        if(te.th32OwnerProcessID==pid){
-            HANDLE t=OpenThread(THREAD_SUSPEND_RESUME,FALSE,te.th32ThreadID);
-            if(t){ ResumeThread(t); CloseHandle(t);} }
-    }while(Thread32Next(th,&te));
-    CloseHandle(th); CloseHandle(ph);
-
-    s.save(outpath);
-    fprintf(stderr,"snapshot: %zu regions (%zu MiB), %zu modules, start_rip=%llx -> %s\n",
-            s.regions.size(), total>>20, s.modules.size(),
-            (unsigned long long)s.hdr.start_rip, outpath);
+    s.hdr.start_rip = start;
+    // The protected module: an explicit base, else the module holding the
+    // vm-enter, else the main executable.
+    if(image_base) s.hdr.image_base = image_base;
+    else if(const Module* m = start ? s.module_at(start) : nullptr) s.hdr.image_base = m->base;
+    else if(!s.modules.empty()) s.hdr.image_base = s.modules.front().base;
+    if(start && !s.module_at(start))
+        std::fprintf(stderr, "warning: start 0x%llx is not inside any loaded module\n", (unsigned long long)start);
+    if(skipped_large)
+        std::fprintf(stderr, "warning: skipped %zu region(s) larger than %llu MiB (raise --max-region-mb)\n",
+                     skipped_large, (unsigned long long)max_region_mb);
+    try { s.save(outpath); }
+    catch(const std::exception& e){ std::fprintf(stderr, "%s\n", e.what()); return 1; }
+    std::fprintf(stderr, "snapshot: %zu regions (%zu MiB), %zu modules, start=0x%llx, image_base=0x%llx -> %s\n",
+                 s.regions.size(), total >> 20, s.modules.size(), (unsigned long long)s.hdr.start_rip,
+                 (unsigned long long)s.hdr.image_base, outpath);
     return 0;
 }
 
 } // namespace vmp
 #else
 namespace vmp {
-int do_snapshot(unsigned long, unsigned long, uint64_t, uint64_t, const char*){
-    fprintf(stderr,"snapshot capture is Windows-only; build on your sandbox.\n");
+int do_snapshot(unsigned long, unsigned long, uint64_t, uint64_t, uint64_t, const char*){
+    std::fprintf(stderr, "snapshot capture is Windows-only; on Linux use tests/ctx_capture.py.\n");
     return 2;
 }
 } // namespace vmp
