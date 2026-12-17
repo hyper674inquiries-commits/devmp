@@ -5,6 +5,8 @@
     python -m unvmp trace     SNAP [--start VA]
     python -m unvmp lift      SNAP [--start VA] [-o out.ll] [--json report.json] ...
     python -m unvmp batch     SNAP --entries 0xA,0xB | --enumerate
+    python -m unvmp capture   launch --break +0x1149 [--hits N] -o DIR -- PROGRAM [ARGS...]   (Linux)
+    python -m unvmp capture   attach --pid PID [--tid TID] [--start VA] -o OUT.snap            (Linux)
 
 `lift` is the full pipeline: single-path lift + verification, then (when the
 function branches) path exploration, CFG merge and verification of the merged
@@ -63,7 +65,7 @@ def cmd_info(a) -> int:
     print(f"regions: {len(snap.regions)} ({total} bytes), modules: {len(snap.modules)}")
     print(f"start_rip: {snap.start_rip:#x}  image_base: {snap.image_base:#x}  protected module: [{lo:#x}, {hi:#x})")
     print(f"rip: {snap.ctx['rip']:#x}  rsp: {snap.ctx['rsp']:#x}  return address: {snap.return_address():#x}"
-          f"  gs_base: {snap.ctx['gs_base']:#x}")
+          f"  fs_base: {snap.ctx['fs_base']:#x}  gs_base: {snap.ctx['gs_base']:#x}")
     for m in snap.modules:
         print(f"  module {m.base:#018x} +{m.size:#x} {m.name}")
     return 0
@@ -205,6 +207,25 @@ def cmd_batch(a) -> int:
     return worst
 
 
+def cmd_capture(a) -> int:
+    from .linux_capture import CaptureError, attach, launch
+    try:
+        if a.mode == "launch":
+            argv = [x for x in a.argv if x != "--"]
+            if not argv:
+                print("error: give the program to run after --", file=sys.stderr)
+                return 1
+            written = launch(argv, a.breaks, a.o, a.hits)
+            print(f"[*] wrote {len(written)} snapshot(s) to {a.o}")
+            return 0 if written else 3
+        path = attach(a.pid, a.tid, a.o, a.start or 0)
+        print(f"[*] wrote {path}")
+        return 0
+    except CaptureError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="unvmp", description="Dynamic VMProtect devirtualizer (x64).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -231,6 +252,21 @@ def build_parser() -> argparse.ArgumentParser:
     lift_args(p)
     p.add_argument("--entries", help="comma-separated vm-enter VAs (default: one per enumerated target)")
     p.set_defaults(fn=cmd_batch)
+
+    p = sub.add_parser("capture", help="Linux: snapshot a process with ptrace")
+    cap = p.add_subparsers(dest="mode", required=True)
+    q = cap.add_parser("launch", help="run a program and snapshot it at breakpoints")
+    q.add_argument("--break", dest="breaks", action="append", required=True, metavar="VA|+OFFSET",
+                   help="absolute address, or +offset from the main executable's base (PIE); repeatable")
+    q.add_argument("--hits", type=int, default=1, help="snapshots per breakpoint (default 1)")
+    q.add_argument("-o", default="snapshots", help="output folder")
+    q.add_argument("argv", nargs=argparse.REMAINDER, help="-- program [args...]")
+    q = cap.add_parser("attach", help="snapshot a running process now")
+    q.add_argument("--pid", type=int, required=True)
+    q.add_argument("--tid", type=int)
+    q.add_argument("--start", type=_int, help="vm-enter VA to record as the start (default: current rip)")
+    q.add_argument("-o", required=True, help="output snapshot path")
+    p.set_defaults(fn=cmd_capture)
     return ap
 
 

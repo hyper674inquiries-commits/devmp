@@ -1,6 +1,7 @@
 # unvmp
 
-Dynamic devirtualizer for VMProtect (x64). Instead of modelling each VM
+Dynamic devirtualizer for VMProtect (x64). Runs on Linux and Windows:
+analysis on either, snapshot capture of Windows and Linux processes. Instead of modelling each VM
 handler, it snapshots a running process at a vm-enter, emulates the VM
 from there, and recovers what the protected function computes as simplified
 expressions, LLVM IR and x86-64.
@@ -12,7 +13,8 @@ the protected code agreed with it on every path.
 ## How it works
 
 1. **Snapshot** a process stopped at a vm-enter: memory, the thread's registers
-   and TEB, and the module list (`vmp_devirt snapshot`, Windows).
+   (TEB on Windows, fs/gs base on Linux) and the module list (`vmp_devirt
+   snapshot` on Windows or Linux, or `unvmp capture` on Linux).
 2. **Trace** it in Unicorn to find the dispatch sites and confirm the function
    returns to its caller (`vmp_devirt trace` / `unvmp trace`).
 3. **Lift** it under Triton with the function's arguments symbolic: Win64
@@ -35,7 +37,17 @@ pip install -e .            # the `unvmp` command; Python 3.10+
 pip install -e .[test]      # plus pytest, keystone-engine and unicorn for the tests
 ```
 
-Native engine and snapshot capturer (C++17, CMake):
+Native engine and snapshot capturer (C++17, CMake). On Linux:
+
+```
+sudo apt install build-essential cmake pkg-config
+pip install unicorn
+cmake -B build -S . -DUNICORN_ROOT=$(python -c "import unicorn,os;print(os.path.dirname(unicorn.__file__))")
+cmake --build build -j
+ctest --test-dir build                      # native tests, including a live ptrace capture
+```
+
+On Windows:
 
 ```
 vcpkg install unicorn                       # or point UNICORN_ROOT at the `unicorn` wheel folder
@@ -55,6 +67,15 @@ vm-enter in a debugger, and note the PID, TID and address:
 ```
 vmp_devirt snapshot --pid <pid> --tid <tid> --start <vm_enter_va> func.snap
 vmp_devirt trace func.snap                  # reached vm-exit: yes?
+```
+
+On Linux the same command works (it needs ptrace rights: root, the parent,
+or `kernel.yama.ptrace_scope=0`). `unvmp capture` can also run a program and
+snapshot it when it reaches an address, without a debugger:
+
+```
+unvmp capture launch --break +0x1149 -o snaps -- ./target arg1   # +offset = PIE-relative
+unvmp capture attach --pid 1234 -o now.snap                       # snapshot a running process
 ```
 
 Find vm-enters, then devirtualize one:
@@ -78,7 +99,8 @@ verification of the merged function. It writes:
 Many entries at once: `unvmp batch snap --entries 0xA,0xB` (or no
 `--entries` to use one stub per enumerated target).
 
-Useful options: `--calls summarize` (see below), `--abi win64|sysv|all`,
+Inputs follow the snapshot's platform: Win64 when it has a TEB in gs,
+otherwise SysV (Linux). Useful options: `--calls summarize` (see below), `--abi win64|sysv|all`,
 `--stack-args N`, `--sym-mem ADDR[:SIZE]`, `--paths N`, `--verify N`,
 `--max`/`--timeout` per run. Exit status: 0 VERIFIED, 2 MISMATCH, 3 any other
 verdict, 1 error.
@@ -103,14 +125,16 @@ results, missing OS state) is listed in the reasons, not hidden.
 By default (`--calls execute`) a call out of the protected module runs the
 callee's code from the snapshot, so the lift contains its real effect and can
 be verified. With `--calls summarize` the callee is skipped and its result
-appears as a named unknown, for example `call_kernel32!GetTickCount_1`, with
-names taken from the PE export tables in the snapshot. That keeps expressions
+appears as a named unknown, for example `call_kernel32!GetTickCount_1` or
+`call_libc!getpid_1`, with names taken from the PE export tables and ELF
+dynamic symbol tables in the snapshot. That keeps expressions
 short, but such lifts are never VERIFIED.
 
 ## Tests
 
 ```
-pytest                      # Python: fixtures, lifting, verification, CFG, CLI, PE rebuild
+pytest                      # Python: fixtures, lifting, verification, CFG, CLI, PE rebuild;
+                            # on Linux also real GCC-built VMs and live ptrace captures
 ctest --test-dir build      # native engine
 ```
 

@@ -4,11 +4,20 @@
 // without it only the self-contained tests run.
 #include "engine.hpp"
 #include "snapshot.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <string>
+#if defined(__linux__)
+#include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+namespace vmp { int do_snapshot(unsigned long pid, unsigned long tid, uint64_t start,
+                                uint64_t image_base, uint64_t max_region_mb, const char* out); }
 
 static int failures = 0, checks = 0;
 #define CHECK(c) do{ checks++; if(!(c)){ failures++; std::fprintf(stderr,"FAIL %s:%d: %s\n",__FILE__,__LINE__,#c);} }while(0)
@@ -125,11 +134,51 @@ static void test_fixtures(const std::string& dir){
     }
 }
 
+
+#if defined(__linux__)
+// Capture a real child process with the Linux capturer: the marker must be in
+// the memory, the registers must be the thread's, and the child must keep
+// running afterwards (every thread detached).
+static volatile char g_marker[] = "UNVMP-LINUX-CAPTURE-MARKER-7f3a";
+static void test_linux_capture(){
+    pid_t child = fork();
+    if(child == 0){ for(;;) { g_marker[0] = 'U'; pause(); } }
+    usleep(200000);
+    const std::string path = "linux_capture_tmp.snap";
+    const int rc = vmp::do_snapshot((unsigned long)child, (unsigned long)child, 0, 0, 512, path.c_str());
+    CHECK(rc == 0);
+    if(rc == 0){
+        auto s = vmp::Snapshot::load(path);
+        const std::string marker(const_cast<const char*>(g_marker));
+        bool found = false, exec_seen = false;
+        for(const auto& r : s.regions){
+            if(std::search(r.data.begin(), r.data.end(), marker.begin(), marker.end()) != r.data.end()) found = true;
+            if(r.hdr.prot == 0x20 || r.hdr.prot == 0x40) exec_seen = true;
+        }
+        CHECK(found);
+        CHECK(exec_seen);
+        CHECK(s.ctx.rsp != 0 && s.ctx.rip != 0 && s.ctx.fs_base != 0);
+        CHECK(s.module_at(s.ctx.rip) != nullptr || !s.modules.empty());
+        bool self_module = false;
+        for(const auto& m : s.modules) if(std::strstr(m.name, "engine_tests")) self_module = true;
+        CHECK(self_module);
+        std::remove(path.c_str());
+    }
+    CHECK(kill(child, 0) == 0);                 // still alive: threads were released
+    kill(child, SIGKILL);
+    int status = 0; waitpid(child, &status, 0);
+    CHECK(vmp::do_snapshot(999999, 999999, 0, 0, 512, "never.snap") != 0);   // no such process
+}
+#endif
+
 int main(int argc, char** argv){
     test_jmp_length();
     test_demand_mapping_next_to_mapped_memory();
     test_mapping_budget();
     test_snapshot_validation();
+#if defined(__linux__)
+    test_linux_capture();
+#endif
     if(argc > 1) test_fixtures(argv[1]);
     else std::fprintf(stderr, "no fixture directory given: snapshot fixture tests skipped\n");
     std::printf("%d/%d checks passed\n", checks - failures, checks);

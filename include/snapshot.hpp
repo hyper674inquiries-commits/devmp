@@ -1,5 +1,6 @@
-// snapshot.hpp — portable snapshot file format shared by the Windows capturer
-// and the OS-independent devirtualization engine.
+// snapshot.hpp — portable snapshot file format shared by the Windows and Linux
+// capturers and the OS-independent devirtualization engine. Region `prot` uses
+// Windows PAGE_* values on both (the Linux capturer converts rwx).
 //
 // A snapshot is a flat file:
 //   [FileHeader]

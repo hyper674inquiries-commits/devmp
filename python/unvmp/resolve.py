@@ -1,5 +1,6 @@
-"""Name call targets: PE export tables read from the snapshot's mapped modules,
-plus optional ELF symbol tables (for Linux fixtures)."""
+"""Name call targets from the snapshot's mapped modules: PE export tables
+(Windows) and ELF dynamic symbol tables (Linux), plus optional ELF symbol
+tables read from a file on disk (static and test binaries)."""
 from __future__ import annotations
 
 import struct
@@ -22,6 +23,7 @@ class Resolver:
         names: dict[int, str] = {}
         for m in snap.modules:
             names.update(pe_exports(snap, m.base, m.name))
+            names.update(elf_exports(snap, m.base, m.name))
         return cls(names)
 
     def add_elf_symbols(self, path: str) -> "Resolver":
@@ -70,6 +72,98 @@ def pe_exports(snap: Snapshot, base: int, module_name: str) -> dict[int, str]:
             continue
         out[base + frva] = f"{short}!{cstr(base + name_rva)}"
     return out
+
+
+# ELF dynamic tags used below.
+_DT_NULL, _DT_HASH, _DT_STRTAB, _DT_SYMTAB, _DT_STRSZ, _DT_SYMENT = 0, 4, 5, 6, 10, 11
+_DT_GNU_HASH = 0x6FFFFEF5
+_MAX_SYMBOLS = 200_000
+
+
+def elf_exports(snap: Snapshot, base: int, module_name: str) -> dict[int, str]:
+    """Defined function symbols of an ELF image mapped at `base`, read from
+    its PT_DYNAMIC segment in the snapshot (what the dynamic loader sees)."""
+    def u(fmt, va):
+        b = snap.read(va, struct.calcsize(fmt))
+        return struct.unpack(fmt, b)[0] if b else None
+
+    if snap.read(base, 4) != b"\x7fELF" or snap.read(base + 4, 1) != b"\x02":
+        return {}
+    e_type = u("<H", base + 0x10)
+    phoff, phentsize, phnum = u("<Q", base + 0x20), u("<H", base + 0x36), u("<H", base + 0x38)
+    if None in (e_type, phoff, phentsize, phnum) or phnum > 256:
+        return {}
+    # Shared objects and PIE executables are linked at 0; ET_EXEC at absolute addresses.
+    bias = base if e_type == 3 else 0
+    dynamic = None
+    for i in range(phnum):
+        ph = base + phoff + i * phentsize
+        if u("<I", ph) == 2:                                    # PT_DYNAMIC
+            dynamic = bias + u("<Q", ph + 0x10)
+    if dynamic is None:
+        return {}
+    tags: dict[int, int] = {}
+    for i in range(512):
+        tag, val = u("<q", dynamic + 16 * i), u("<Q", dynamic + 16 * i + 8)
+        if tag is None or tag == _DT_NULL:
+            break
+        tags.setdefault(tag, val)
+
+    def ptr(v):
+        # The loader relocates these in place; an unrelocated value is an offset.
+        return v if v >= base else v + bias
+
+    if _DT_SYMTAB not in tags or _DT_STRTAB not in tags:
+        return {}
+    symtab, strtab = ptr(tags[_DT_SYMTAB]), ptr(tags[_DT_STRTAB])
+    syment = tags.get(_DT_SYMENT, 24)
+    count = _elf_symbol_count(snap, tags, ptr)
+    if not count or syment != 24:
+        return {}
+    short = module_name.split(".so", 1)[0] if module_name else f"mod_{base:x}"
+    out: dict[int, str] = {}
+    for i in range(min(count, _MAX_SYMBOLS)):
+        sym = snap.read(symtab + 24 * i, 24)
+        if not sym:
+            break
+        st_name, st_info, _other, st_shndx, st_value, _size = struct.unpack("<IBBHQQ", sym)
+        if st_info & 0xF != 2 or st_shndx == 0 or not st_value:  # defined STT_FUNC only
+            continue
+        name = bytearray()
+        while len(name) < 256:
+            c = snap.read(strtab + st_name + len(name), 1)
+            if not c or c == b"\0":
+                break
+            name += c
+        if name:
+            out.setdefault(bias + st_value, f"{short}!{name.decode('latin1')}")
+    return out
+
+
+def _elf_symbol_count(snap: Snapshot, tags: dict, ptr) -> int:
+    def u32(va):
+        b = snap.read(va, 4)
+        return struct.unpack("<I", b)[0] if b else None
+    if _DT_HASH in tags:                                       # SysV hash: nchain
+        return u32(ptr(tags[_DT_HASH]) + 4) or 0
+    if _DT_GNU_HASH not in tags:
+        return 0
+    gh = ptr(tags[_DT_GNU_HASH])
+    nbuckets, symoffset, bloom = u32(gh), u32(gh + 4), u32(gh + 8)
+    if None in (nbuckets, symoffset, bloom) or nbuckets > 1 << 20:
+        return 0
+    buckets = gh + 16 + 8 * bloom
+    last = 0
+    for i in range(nbuckets):
+        last = max(last, u32(buckets + 4 * i) or 0)
+    if last < symoffset:
+        return symoffset
+    chain = buckets + 4 * nbuckets
+    while True:                                                # walk to the end of the last chain
+        h = u32(chain + 4 * (last - symoffset))
+        if h is None or h & 1:
+            return last + 1
+        last += 1
 
 
 def elf_functions(path: str) -> dict[int, str]:

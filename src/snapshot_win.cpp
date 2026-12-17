@@ -201,10 +201,10 @@ int do_snapshot(DWORD pid, DWORD tid, uint64_t start, uint64_t image_base,
 }
 
 } // namespace vmp
-#else
+#elif !defined(__linux__)
 namespace vmp {
 int do_snapshot(unsigned long, unsigned long, uint64_t, uint64_t, uint64_t, const char*){
-    std::fprintf(stderr, "snapshot capture is Windows-only; on Linux use tests/ctx_capture.py.\n");
+    std::fprintf(stderr, "snapshot capture is supported on Windows and Linux only.\n");
     return 2;
 }
 } // namespace vmp
