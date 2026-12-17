@@ -1,121 +1,90 @@
-# vmp_devirt — how to use
+# Using unvmp on a real target
 
-## One-click: Windows Sandbox (does everything automatically)
-If you're on Windows 10/11 Pro/Enterprise with the **Windows Sandbox** feature
-enabled (Optional Features → Windows Sandbox; virtualization on in BIOS):
+Analyze protected samples only inside a disposable Windows VM with no access
+to your real accounts or network shares.
 
-1. Copy this entire release folder to your host at **`C:\vmp`**
-   (you should then have `C:\vmp\bin`, `C:\vmp\devirt`, `C:\vmp\sample`,
-   `C:\vmp\sandbox`, and `C:\vmp\vmp_sandbox.wsb`).
-   Using another path? Edit the two `HostFolder`/`SandboxFolder` lines in
-   `vmp_sandbox.wsb`.
-2. Double-click **`vmp_sandbox.wsb`**.
+## 1. Set up the analysis VM
 
-The sandbox boots, and `sandbox/setup.ps1` auto-installs Python + Triton + LLVM,
-decompresses the sample, runs the engine `trace`, and runs the Triton
-devirtualizer (`--llc`) — all unattended. Results land in **`C:\vmp\OUTPUT`**
-(shared back to your host) and a full log opens in Notepad. The sandbox is
-disposable, so running the actual malware there later is safe.
+- Windows 10/11 x64, Python 3.10+, `pip install -e .` from this folder.
+- The native tool (`vmp_devirt.exe`, see the README build steps) for
+  capturing snapshots.
+- A debugger such as x64dbg to stop the target where you want.
 
-Everything below is the manual/CLI path (and how the sandbox drives it).
+## 2. Pick a vm-enter
 
-## Live analysis of the bundled Anomaly.exe (RUNS THE CHEAT — sandbox only)
-`target\Anomaly.exe` is bundled. The auto-setup does NOT run it (it only uses
-the safe snapshot). To analyze the live process, **inside the running sandbox**
-open `C:\vmp` and run:
+Run the target under the debugger. A VMProtect vm-enter is a short stub,
+`push imm32` followed by `call`/`jmp` into the VM. To find candidates:
+
+1. Take a first snapshot anywhere after unpacking (step 3), then run
+   `unvmp enumerate first.snap`. Targets shared by many stubs are the VM entries.
+2. Set a breakpoint on the stub of the routine you care about and let the
+   target hit it, so the registers hold the real arguments of that call.
+
+## 3. Capture
+
+From an elevated prompt, while the target is stopped on the stub:
+
 ```
-C:\vmp\ANALYZE_LIVE.cmd                  (default: entry vm-enter 0x142b36297)
-C:\vmp\ANALYZE_LIVE.cmd 0x<vm_enter_va>  (a specific routine you picked)
+vmp_devirt snapshot --pid <PID> --tid <TID> --start <stub_va> func.snap
 ```
-It launches Anomaly.exe, waits for the packer to unpack, snapshots the running
-process (Anomaly has no ASLR, so it loads at 0x140000000 and the analysis VAs
-match), stops it, then traces + devirtualizes → `C:\vmp\OUTPUT\anomaly_live.*`.
 
-Reality check: the default VA is the program entry (constant startup output).
-To devirtualize a *real routine*, pick its vm-enter VA — run it under x64dbg in
-the sandbox and break where you want, or inspect
-`vmp_devirt.exe trace C:\vmp\OUTPUT\anomaly_live.snap` for dispatch sites — then
-pass that VA. The cheat injects into AMD/NVIDIA GPU services; in a bare sandbox
-those may be absent so it can self-exit early — increase the wait with
-`-WaitSeconds` in `snapshot_live.ps1`, or snapshot under x64dbg at a breakpoint.
+The capturer suspends every thread, records memory, registers and the
+thread's TEB, then resumes the threads. It warns about threads it could not
+suspend and regions it skipped (raise the limit with `--max-region-mb`).
 
----
+## 4. Check the run
 
-A dynamic VMProtect devirtualizer. Two parts:
-
-- **`bin/vmp_devirt.exe`** — native Windows x64 engine (cross-compiled here with
-  MinGW, static). Captures a process snapshot and traces the VM structure.
-- **`devirt/devirt_snap.py`** — Triton devirtualizer. Consumes the same snapshot
-  and lifts a virtualized function to LLVM IR, then `llc` -> x86-64. No C++ build.
-
-The split is deliberate: the Triton/LLVM stack can't be cross-compiled from
-Linux, but it runs on Windows with one `pip install`.
-
-## What was validated vs what you test
-- Engine logic: run here natively on the real sample (traces the VM, 2,058
-  virtual ops). The Windows `.exe` is the same source cross-compiled to a valid
-  PE32+ — I could not run it under Wine in my sandbox (Wine is broken in that
-  container, even for hello-world), so you confirm the `.exe` on your box.
-- `devirt_snap.py`: validated end-to-end here on `sample/anomaly.snap` —
-  emulated the real VM, reached a vm-exit, lifted to LLVM, and `llc` produced
-  x86-64. Works today.
-
-## Prerequisites on your sandbox
-- Windows x64 (a disposable analysis VM — Anomaly.exe is admin-level game-hack
-  code; do not run it on a real machine).
-- Python 3.10+ and: `pip install triton-library`
-- LLVM `llc` on PATH (for the `--llc` step). From LLVM releases or `winget install LLVM.LLVM`.
-
-## Quick test (no malware needed) — prove the toolchain
 ```
-cd sample && gunzip anomaly.snap.gz        # -> anomaly.snap (a snapshot of this sample)
-..\bin\vmp_devirt.exe trace anomaly.snap   # engine: prints dispatch sites / virtual ops
-python ..\devirt\devirt_snap.py anomaly.snap --llc   # devirt -> devirt_out_*.ll(.s)
+vmp_devirt trace func.snap        # or: unvmp trace func.snap
 ```
-`trace` should report thousands of virtual ops; `devirt_snap.py` should drive
-the VM, hit a vm-exit, and write per-register LLVM + `.s` x86 files.
 
-## Real workflow — devirtualize a function of Anomaly.exe
-1. Launch Anomaly.exe under x64dbg on the sandbox. Set a breakpoint at the
-   vm-enter of the routine you care about (e.g. the ECDSA config-auth near the
-   `/api/config` handling). Note the PID, the current thread TID (x64dbg shows
-   it), and the vm-enter VA.
-2. Capture a snapshot (run vmp_devirt.exe as admin so it can read the process):
-   ```
-   vmp_devirt.exe snapshot --pid <PID> --tid <TID> --start <vm_enter_VA> func.snap
-   ```
-3. Inspect the VM:
-   ```
-   vmp_devirt.exe trace func.snap --start <vm_enter_VA>
-   ```
-4. Devirtualize to x86:
-   ```
-   python devirt_snap.py func.snap --start <vm_enter_VA> -o func.ll --llc
-   ```
-   Output: `func_rax.ll`, `func_rax.ll.s`, ... one LLVM module + x86 per output
-   register, each expressing that output in terms of the function's inputs
-   (rax/rcx/rdx/r8/r9 are symbolized by default — edit the script for others).
+Look for `stop: vm-exit`. Other stop reasons:
 
-## Notes / limits (honest)
-- Devirtualizes the **executed path**. For branchy functions, capture snapshots
-  with different inputs and lift each, or extend the script to fork at branches.
-- External API calls mid-function are stubbed (cpuid/rdtsc/syscall). A function
-  that calls OS APIs may need those concretized from the snapshot.
-- `snapshot_win.cpp` reads `gs_base` correctly for the common case; for a
-  cross-process edge case see the note in `src/snapshot_win.cpp`.
-- Output is per-function; it is not a whole-binary rebuild and does not repair
-  the IAT. Verify each lifted function by running it against the original.
-- The C++ Triton lifter (`src/lifter_triton.cpp` in the source tree) is the
-  same algorithm if you want it fully native; build it with `vcpkg install
-  triton llvm`. `devirt_snap.py` is the ready-to-run equivalent.
+| stop | usually means |
+|---|---|
+| `instruction-budget`, `timeout` | very long function, or a loop waiting on state the snapshot lacks; raise `--max-insns` / `--max` |
+| `fault`, `mapping-budget` | the code read memory the snapshot does not have; capture later, or from a different thread |
+| `null-divergence` | a pointer in the snapshot was null where the real run had a value |
+| `left-module` | the function left the module without returning (for example a tail jump into a DLL) |
 
-## Rebuild the engine .exe yourself (optional)
-Cross-compile from Linux (what I did):
+## 5. Devirtualize
+
 ```
-# static MinGW builds of capstone + unicorn (x86), then:
-x86_64-w64-mingw32-g++-posix -std=c++17 -O2 -DNO_TRITON \
-  -I include -I <unicorn>/include -I <capstone>/include \
-  src/main.cpp src/engine.cpp src/snapshot_win.cpp \
-  <unicorn libs> <capstone lib> -lpsapi -lws2_32 -lwinmm -lbcrypt \
-  -static -static-libgcc -static-libstdc++ -o vmp_devirt.exe
+unvmp lift func.snap -o out/func.ll --json out/func.json --ghidra --ida
 ```
+
+Read the verdict and its reasons (README, "Verdicts"):
+
+- **PARTIAL** on the single path, followed by a merged **VERIFIED**, is the
+  normal result for a branching function.
+- **CONSISTENT** lists what could not be checked. Usually `rdtsc` or `cpuid`
+  in an anti-debug check, or an exploration cut short (raise `--paths`).
+- **UNVERIFIED** because of summarized calls: rerun without `--calls summarize`.
+- If the function takes a pointer, pass the memory it reads as inputs with
+  `--sym-mem ADDR:SIZE` (repeatable). Otherwise that memory stays at its
+  snapshot value.
+
+## 6. Use the output
+
+- `out/func_cfg.ll.s` (or `func_<reg>.ll.s`): x86-64 of the recovered function.
+- `func_ghidra.py` / `func_ida.py`: put the expressions in a comment at the vm-enter.
+- `func.json`: everything above, for scripts.
+
+## Rebuilding an unpacked image
+
+After dumping an unpacked image and recovering its imports and entry point:
+
+```
+python tools/pe_rebuild.py dumped.exe rebuilt.exe --imports imports.json --oep 0x1234
+```
+
+`imports.json` maps each DLL to `[["Function", iat_slot_rva], ...]`. Slots
+that are not consecutive get their own import descriptor. The tool refuses to
+write when the header has no room for another section, so it never overwrites
+section data. The result is checked structurally only; run it only inside the VM.
+
+## Linux targets
+
+`tests/ctx_capture.py` captures snapshots of a Linux process at chosen
+function entries with ptrace. Use `--abi sysv` when lifting them.
+`tests/make_snap_elf.py` builds a snapshot from a non-PIE ELF without running it.

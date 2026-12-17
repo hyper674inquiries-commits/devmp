@@ -1,6 +1,9 @@
 # never commit malware, snapshots, or large build artifacts
 *.exe
 *.snap
+*.json
+*.egg-info/
+.pytest_cache/
 *.snap.gz
 *.ll
 *.s

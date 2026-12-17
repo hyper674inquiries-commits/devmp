@@ -1,106 +1,144 @@
 # unvmp
 
-Dynamic devirtualizer for VMProtect (x64). Recovers protected functions as
-LLVM IR / x86-64 by snapshotting a running process and emulating the VM, instead
-of statically modelling the handlers. Works on builds that static tools choke on
-(3.x, including recent).
+Dynamic devirtualizer for VMProtect (x64). Instead of modelling each VM
+handler, it snapshots a running process at a vm-enter, emulates the VM
+from there, and recovers what the protected function computes as simplified
+expressions, LLVM IR and x86-64.
 
-Every lift is checked by **differential verification**: the tool re-runs the
-real VM with random inputs and confirms the lifted result predicts it. You get a
-`VERIFIED` / `MISMATCH` verdict, not a "trust me."
+Every result carries a verdict that says how far it was checked (see
+[Verdicts](#verdicts)). Nothing is labelled VERIFIED unless independent runs of
+the protected code agreed with it on every path.
 
 ## How it works
 
-1. Snapshot the target process at a vm-enter (memory + thread context).
-2. Load the snapshot into Unicorn, trace the VM, find the dispatcher and the
-   function's vm-exit.
-3. Re-run under Triton with symbolic inputs; build the output expressions.
-4. `synthesize` + `simplify` collapse the ADD/NOR handler chains back to real ops.
-5. If the function branches, enumerate every path (iterative concolic) and merge
-   them into one function with nested LLVM `select`s.
-6. Lift to LLVM IR, lower to x86 with llvmlite. Verify.
+1. **Snapshot** a process stopped at a vm-enter: memory, the thread's registers
+   and TEB, and the module list (`vmp_devirt snapshot`, Windows).
+2. **Trace** it in Unicorn to find the dispatch sites and confirm the function
+   returns to its caller (`vmp_devirt trace` / `unvmp trace`).
+3. **Lift** it under Triton with the function's arguments symbolic: Win64
+   `rcx rdx r8 r9` plus stack arguments (or SysV for Linux fixtures), and any
+   memory you name with `--sym-mem`.
+4. **Simplify** each output with Triton's LLVM and solver simplifiers (and
+   program synthesis), which undo the bit-sliced handler chains.
+5. **Explore every path.** Each input-dependent decision on the path is
+   negated and the solver finds inputs that take the other side. That covers
+   both conditional jumps and the computed jumps VMProtect 3 uses to branch
+   (a handler address picked from the flags).
+6. **Merge** the paths into one LLVM function per output, optimize it to a
+   single branch-free x86 function, and **verify** it by JIT-compiling it and
+   comparing with fresh runs of the protected code on random inputs.
 
-## Features
+## Install
 
-- **Differential verification** — sound; correctly fails a path-incomplete lift.
-- **N-branch CFG reconstruction** — concolic path enumeration → nested selects,
-  re-verified against the VM.
-- **Memory-store reconstruction** — isolates output stores from VM scratch,
-  lifts the stored value, verifies against the VM's real memory.
-- **Import resolution (IAT)** — maps call targets to `module!name` from the
-  symbol/export table.
-- **External-call summaries** — resolved calls kept as named functions over
-  their args (`helper(a+b)`), not inlined or concretized.
-- **Concolic multi-path**, **memory-write capture**, **vm-enter enumeration**.
-- **ASLR rebasing** + cross-process TEB (`NtQueryInformationThread`).
-- Fast engine (byte-pattern dispatch, no per-instruction Capstone on the hot path).
-- **Ghidra / IDA export** (annotations + patch-back stub).
-
-## Build
-
-Engine (C++):
 ```
-vcpkg install unicorn capstone triton llvm
+pip install -e .            # the `unvmp` command; Python 3.10+
+pip install -e .[test]      # plus pytest, keystone-engine and unicorn for the tests
+```
+
+Native engine and snapshot capturer (C++17, CMake):
+
+```
+vcpkg install unicorn                       # or point UNICORN_ROOT at the `unicorn` wheel folder
 cmake -B build -S . -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake
 cmake --build build --config Release
+ctest --test-dir build                      # native tests
 ```
 
-Python lifter (no build):
-```
-pip install -r requirements.txt
-```
+The C++ `devirt` command is built only when libTriton is found. Without it,
+use `unvmp lift`, which is the reference implementation.
 
 ## Usage
 
-```
-unvmp snapshot --pid <pid> --tid <tid> --start <vm_enter_va> func.snap
-unvmp trace    func.snap
-python python/devirt.py func.snap --verify 16 --paths 6 --ghidra --ida -o func.ll
-```
+Capture a snapshot. Run the target in a disposable VM, stop it at the
+vm-enter in a debugger, and note the PID, TID and address:
 
-Output per run: `func_<reg>.ll` + `.s` (x86), a merged `func_cfg.ll(.s)` when the
-function branches, a verification verdict, captured memory writes, and optional
-Ghidra/IDA scripts.
-
-List vm-enters:
 ```
-python python/devirt.py image.snap --enumerate
+vmp_devirt snapshot --pid <pid> --tid <tid> --start <vm_enter_va> func.snap
+vmp_devirt trace func.snap                  # reached vm-exit: yes?
 ```
 
-No live target? Make a snapshot from any PE/ELF for testing:
+Find vm-enters, then devirtualize one:
+
 ```
-python examples/make_snapshot_from_pe.py target.exe test.snap
+unvmp enumerate func.snap
+unvmp lift func.snap --start 0x140012345 -o out/func.ll --json out/func.json --ghidra --ida
 ```
 
-## Validated against ground truth
+`lift` prints the expression for each output, the verification of the single
+path, and (when the function branches) the explored paths and the
+verification of the merged function. It writes:
 
-`tests/` has small controllable VMs with known semantics; each validator prints
-a PASS/FAIL verdict vs the real VM:
+| file | contents |
+|---|---|
+| `func_<out>.ll`, `.ll.s` | one function per output (single-path functions) |
+| `func_cfg.ll`, `.ll.s` | `devirt_<out>(inputs...)` merged over all paths |
+| `func.json` | verdict, reasons, paths, external calls, stubs, outputs |
+| `func_ghidra.py`, `func_ida.py` | comments with the recovered expressions |
 
-| fixture | function | validates |
-|---|---|---|
-| `mini_vm.c`      | `(a<b)?a+b:a^b`                   | CFG merge (1 branch) |
-| `mini_vm2.c`     | `(a<b)?a+b:(a<100?a^b:a-b)`       | N-branch CFG (3 paths) — 3000/3000 |
-| `mini_vm3.c`     | writes result to memory          | memory-store reconstruction — 2000/2000 |
-| `mini_vm_call.c` | `helper(a+b)`                    | import resolution + call summaries — 2000/2000 |
+Many entries at once: `unvmp batch snap --entries 0xA,0xB` (or no
+`--entries` to use one stub per enumerated target).
 
-## What it does / doesn't
+Useful options: `--calls summarize` (see below), `--abi win64|sysv|all`,
+`--stack-args N`, `--sym-mem ADDR[:SIZE]`, `--paths N`, `--verify N`,
+`--max`/`--timeout` per run. Exit status: 0 VERIFIED, 2 MISMATCH, 3 any other
+verdict, 1 error.
 
-Does: single- and multi-path functions, memory stores, resolved imports, ASLR,
-and self-verifies the output.
+## Verdicts
 
-Doesn't (yet): rebuild a runnable image (import resolver is done; OEP + loadable
-PE reconstruction is not), Intel-PT / DBI stealth capture, whole-binary batch at
-scale. See `docs/IMPROVEMENTS.md` for the exact status of each.
+| verdict | meaning |
+|---|---|
+| VERIFIED | every output matched fresh runs on random inputs, across all paths, with nothing stubbed |
+| PARTIAL | correct on its own path; other inputs take paths this lift does not cover |
+| CONSISTENT | matched, but part of the path could not be checked: a `syscall`/`cpuid`/`rdtsc` got a fixed value, or exploration stopped before every branch was covered |
+| UNVERIFIED | too few comparable trials, the run did not reach the vm-exit, or the lift depends on summarized calls |
+| MISMATCH | at least one output differed; the report lists the inputs |
+
+The reference runs execute the protected code from the snapshot in the same
+emulator, including the code of called DLL functions. They are not runs on
+the native CPU, so anything the emulator cannot reproduce (fixed instruction
+results, missing OS state) is listed in the reasons, not hidden.
+
+### External calls
+
+By default (`--calls execute`) a call out of the protected module runs the
+callee's code from the snapshot, so the lift contains its real effect and can
+be verified. With `--calls summarize` the callee is skipped and its result
+appears as a named unknown, for example `call_kernel32!GetTickCount_1`, with
+names taken from the PE export tables in the snapshot. That keeps expressions
+short, but such lifts are never VERIFIED.
+
+## Tests
+
+```
+pytest                      # Python: fixtures, lifting, verification, CFG, CLI, PE rebuild
+ctest --test-dir build      # native engine
+```
+
+The fixtures (`tests/fixtures.py`) are small VMs assembled with Keystone in
+the shape of a VMProtect VM: vm-enter stubs, a table dispatcher, handlers, an
+external DLL call, a store to memory, a stack argument, an `rdtsc`, and a
+branch done by computed jump. Results are checked against plain Python
+reference implementations, not only against the emulator. See
+[tests/README.md](tests/README.md).
+
+## Limits
+
+- One function at a time. `batch` loops over entries, but each starts from the
+  snapshot's register and memory state.
+- Inputs are registers, stack arguments and the memory you list. Other memory
+  the function reads keeps its snapshot value.
+- Path exploration is bounded by `--paths` (default 32). If it stops early,
+  the merged verdict says so.
+- Intel PT capture is not implemented.
+- `tools/pe_rebuild.py` rebuilds an import table and entry point. The rebuilt
+  file is checked structurally; running it is up to you, in a VM.
 
 ## Notes
 
-For malware analysis and research on binaries you're authorized to touch. Run
-untrusted targets in a VM/sandbox. Not for bypassing licensing on software you
-don't own.
+For malware analysis and research on binaries you are authorized to examine.
+Capture and analyze untrusted targets only in a disposable VM. Not for
+bypassing licensing of software you do not own.
 
-## Credits
-
-Built on Unicorn, Capstone, Triton, and llvmlite. See `THIRD_PARTY-NOTICES.md`.
-The C++ engine statically links Unicorn (GPL-2.0) — license binary releases
-GPL-2.0.
+Built on Unicorn, Capstone, Triton, llvmlite and pefile; see
+[THIRD_PARTY-NOTICES.md](THIRD_PARTY-NOTICES.md). The native engine links
+Unicorn (GPL-2.0), so distributed binaries are GPL-2.0.
