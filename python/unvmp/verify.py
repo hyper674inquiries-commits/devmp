@@ -59,7 +59,9 @@ def stub_reasons(run) -> list[str]:
 def decide(v: Verification, min_passed: int, min_comparable: float, caps: list[str]) -> Verification:
     if v.failed:
         v.verdict = MISMATCH
-    elif v.passed < min_passed or v.comparable < min_comparable * v.trials:
+    # Off-path trials say nothing about this lift (that is what PARTIAL
+    # reports); the comparable share is of the trials that took its path.
+    elif v.passed < min_passed or v.comparable < min_comparable * (v.trials - v.off_path):
         v.verdict = UNVERIFIED
         if v.off_path:
             v.reasons.append(f"only {v.comparable} of {v.trials} trials followed the lifted path; "

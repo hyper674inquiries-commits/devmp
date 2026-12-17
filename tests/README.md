@@ -33,8 +33,25 @@ Every lift is checked against the plain Python reference in `FUNCTIONS`, not
 only against the emulator. Negative tests make sure a tampered lift is
 reported as MISMATCH and an incomplete path exploration is never VERIFIED.
 
-## Linux helpers
+## Linux
 
-`make_snap_elf.py`, `ctx_capture.py` (ptrace context capture), `oep_find.py`
-(write-then-execute OEP finder) and `batch.py` work on the C fixtures
-(`*.c`) built with GCC on Linux. They are not part of the automatic suites.
+On x86-64 Linux with GCC, `test_linux.py` builds the C fixtures (`*.c`) and
+checks, against their C oracles:
+
+- the real computed-goto VMs (`mini_vm*.c`) merge to a VERIFIED function;
+- `unvmp lift` works on an ELF snapshot;
+- `unvmp capture launch` on a PIE binary with a `+offset` breakpoint captures
+  the right arguments and fs base, and the capture names libc functions;
+- `unvmp capture attach` snapshots a running process and leaves it running;
+- `capture launch` on a multi-threaded program (`threads_fixture.c`) captures
+  hits that happen only in worker threads, stops every thread for each
+  snapshot, ends when the program exits first, and loses no signal.
+
+The native suite (`ctest`) also captures a forked child with the Linux
+capturer. `test_elf_resolve.py` checks ELF symbol naming on synthetic images
+on every OS. CI (`.github/workflows/ci.yml`) runs everything on Ubuntu and
+Windows.
+
+Helpers: `make_snap_elf.py` (snapshot of a non-PIE ELF without running it),
+`ctx_capture.py` (wrapper for `unvmp capture launch`), `oep_find.py`
+(write-then-execute OEP finder) and `batch.py`.

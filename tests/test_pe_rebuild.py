@@ -9,7 +9,11 @@ import pe_rebuild  # noqa: E402
 
 
 def sample_pe():
+    """A real 64-bit PE: the Windows Python executable. On Linux and macOS the
+    interpreter is not a PE, so these tests are skipped there."""
     exe = Path(sys.executable)
+    if exe.read_bytes()[:2] != b"MZ":
+        pytest.skip("needs a Windows PE executable as the sample")
     pe = pefile.PE(str(exe), fast_load=True)
     if pe.OPTIONAL_HEADER.Magic != 0x20B:
         pytest.skip("needs a 64-bit Python executable as the sample PE")

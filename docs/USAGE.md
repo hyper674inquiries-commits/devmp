@@ -83,8 +83,26 @@ that are not consecutive get their own import descriptor. The tool refuses to
 write when the header has no room for another section, so it never overwrites
 section data. The result is checked structurally only; run it only inside the VM.
 
-## Linux targets
+## Linux
 
-`tests/ctx_capture.py` captures snapshots of a Linux process at chosen
-function entries with ptrace. Use `--abi sysv` when lifting them.
-`tests/make_snap_elf.py` builds a snapshot from a non-PIE ELF without running it.
+Everything runs on Linux: analysis (`unvmp`), the native engine, and capture.
+
+- **Capture a running process:** `sudo vmp_devirt snapshot --pid P --tid T --start VA out.snap`
+  or `unvmp capture attach --pid P [--tid T] -o out.snap`. All threads are
+  stopped while memory is read, then released.
+- **Capture at an address:** `unvmp capture launch --break +0x1149 -o snaps -- ./target args`.
+  Use `+offset` for PIE executables (offset from the executable's load base,
+  as `nm` or `objdump` show it) or an absolute address for non-PIE ones.
+  `--hits N` takes N snapshots per address. Every thread is followed: a hit
+  in any thread stops all of them for the snapshot, and signals that arrive
+  meanwhile are delivered afterwards. The program is stopped after the last
+  capture, or ends on its own if it exits first.
+- **Permissions:** ptrace needs root, the parent process (as `capture launch`
+  is), or `kernel.yama.ptrace_scope=0`.
+- **Without running anything:** `tests/make_snap_elf.py` builds a snapshot of a
+  function in a non-PIE ELF.
+- **Inputs** default to SysV (`rdi rsi rdx rcx r8 r9`) for Linux snapshots.
+  Call targets are named from each module's ELF dynamic symbols
+  (`libc!puts`); add `--elf-symbols ./target` to name static functions too.
+- **Windows targets on Linux:** capture on Windows, copy the `.snap` file,
+  analyse it on Linux. Snapshots are the same format everywhere.

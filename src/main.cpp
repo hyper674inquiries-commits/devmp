@@ -72,7 +72,7 @@ uint64_t number(const char* s, const char* what){
 }
 
 // Run llc without a shell, so file names are never interpreted as commands.
-int run_llc(const std::string& in, const std::string& out){
+[[maybe_unused]] int run_llc(const std::string& in, const std::string& out){
     const char* argv[] = {"llc", "-O2", "-filetype=asm", in.c_str(), "-o", out.c_str(), nullptr};
 #ifdef _WIN32
     intptr_t rc = _spawnvp(_P_WAIT, "llc", argv);
@@ -99,9 +99,9 @@ int cmd_info(const Args& a){
     auto s = vmp::Snapshot::load(a.pos[0]);
     uint64_t bytes = 0; for(const auto& r : s.regions) bytes += r.data.size();
     std::printf("regions: %zu (%llu bytes)\nmodules: %zu\nstart_rip: 0x%llx\nimage_base: 0x%llx\n"
-                "rip: 0x%llx rsp: 0x%llx gs_base: 0x%llx\n", s.regions.size(), (unsigned long long)bytes,
+                "rip: 0x%llx rsp: 0x%llx fs_base: 0x%llx gs_base: 0x%llx\n", s.regions.size(), (unsigned long long)bytes,
                 s.modules.size(), (unsigned long long)s.hdr.start_rip, (unsigned long long)s.hdr.image_base,
-                (unsigned long long)s.ctx.rip, (unsigned long long)s.ctx.rsp, (unsigned long long)s.ctx.gs_base);
+                (unsigned long long)s.ctx.rip, (unsigned long long)s.ctx.rsp, (unsigned long long)s.ctx.fs_base, (unsigned long long)s.ctx.gs_base);
     for(const auto& m : s.modules)
         std::printf("  module 0x%016llx +0x%llx %s\n", (unsigned long long)m.base, (unsigned long long)m.size, m.name);
     return 0;
